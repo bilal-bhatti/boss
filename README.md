@@ -10,6 +10,7 @@ Built on [`rs-matter`](https://github.com/project-chip/matter-rs).
 
 - **Build & run**: see [`DEPLOYMENT.md`](./DEPLOYMENT.md).
 - **Design & internals**: see [`AGENTS.md`](./AGENTS.md).
+- **Z-Wave to MQTT server** (`zwave/`, a separate package): see [`docs/zwave.md`](./docs/zwave.md).
 
 ## Quick start
 

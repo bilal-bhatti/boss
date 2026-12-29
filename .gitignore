@@ -1,3 +1,4 @@
 /target
+/zwave/target
 **/*.rs.bk
 .DS_Store

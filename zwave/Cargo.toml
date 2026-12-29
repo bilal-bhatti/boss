@@ -1,0 +1,29 @@
+[package]
+name = "boss-zwave"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Connects the switches of a Z-Wave USB stick to MQTT, for boss"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+zwave-host = "0.2.2"
+zwave-serial = "0.2.2"
+tokio = { version = "1", features = ["rt", "macros", "signal", "sync", "time"] }
+# Plain TCP: the default features add a TLS stack that needs a C compiler.
+rumqttc = { version = "0.24", default-features = false }
+thiserror = "2"
+env_logger = "0.11"
+# The Z-Wave crates log through `tracing`; the `log` feature forwards that to env_logger.
+tracing = { version = "0.1", features = ["log"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# A panic in any task ends the process, so that systemd restarts it.
+[profile.release]
+panic = "abort"
+
+[dev-dependencies]
+zwave-sim = "0.2.2"
+tokio = { version = "1", features = ["io-util"] }
