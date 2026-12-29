@@ -13,7 +13,7 @@ troubleshooting. For design/architecture see [`AGENTS.md`](./AGENTS.md).
 ```
 ESPHome switches ──MQTT──▶  broker (relay, 192.0.2.10)
                                   │
-                                  ▼  homeassistant/switch/# (discovery)
+                                  ▼  homeassistant/{switch,light}/# (discovery)
                            boss container (192.0.2.20)  ──Matter/mDNS──▶  Apple Home hub
 ```
 
@@ -104,7 +104,7 @@ incus file push target/x86_64-unknown-linux-musl/release/boss boss/usr/local/bin
 incus exec boss -- systemctl start boss
 ```
 
-Commissioning state in `/var/lib/boss` survives updates, so the device stays
+Commissioning state and endpoint numbers in `/var/lib/boss` survive updates, so the device stays
 paired across binary upgrades. The config at `/etc/default/boss` is **not**
 re-pushed (it holds the real, environment-specific broker IP) — leave it alone.
 Push the unit too only if `deploy/boss.service` changed (then `daemon-reload`).
@@ -163,7 +163,31 @@ it does not change across restarts.
 
 ---
 
-## 8. Operations
+## 8. Endpoint numbers
+
+A Matter controller knows a bridged device by its endpoint number: its room, name and automations
+belong to the number. boss therefore saves the number of every device it has bridged in
+`endpoints.json` in the state directory:
+
+```
+{
+  "light/zwave_c0ffee01_4": 3,
+  "switch/ESPsocket1234": 2
+}
+```
+
+- The key is the discovery component and the device's unique ID. A device that changes from `switch`
+  to `light` gets a new number, because a controller does not expect the device type of an
+  endpoint to change.
+- A new device gets the lowest free number. The number of a removed device stays reserved, so the
+  device gets it back when it returns. There are 16 numbers (2 to 17).
+- When all are taken, boss logs an error for each further device. To free a number, stop boss,
+  delete the line of a device that is gone, and start boss.
+- boss does not start with a damaged file. It names the problem in the log.
+
+---
+
+## 9. Operations
 
 ```
 incus exec boss -- systemctl status boss      # state
@@ -172,7 +196,8 @@ incus exec boss -- systemctl restart boss      # restart
 incus exec boss -- systemctl stop boss         # stop
 ```
 
-To re-commission from scratch (new fabric/QR), clear the state dir:
+To re-commission from scratch (new fabric/QR), clear the state dir. This also deletes the endpoint
+numbers:
 ```
 incus exec boss -- systemctl stop boss
 incus exec boss -- rm -rf /var/lib/boss/*
@@ -181,7 +206,7 @@ incus exec boss -- systemctl start boss
 
 ---
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 - **`mDNS responder unavailable (StdIoError)` with the avahi build** — boss
   couldn't reach avahi over the system D-Bus. Causes: avahi-daemon/dbus not
@@ -196,7 +221,7 @@ incus exec boss -- systemctl start boss
   avahi/the host; if it persists, confirm avahi is advertising
   (`avahi-browse -atp | grep -i matter`).
 - **No devices bridged** — verify broker reachability and that discovery is
-  retained: `mosquitto_sub -h 192.0.2.10 -t 'homeassistant/switch/#' -v`.
+  retained: `mosquitto_sub -h 192.0.2.10 -t 'homeassistant/#' -v`.
 - **`text file busy` on push** — stop the service before pushing the binary.
 - **`Address already in use` on mDNS** (built-in backend only) — something owns
   UDP 5353 (avahi, or macOS `mDNSResponder`); use the `avahi` backend, or free
@@ -208,8 +233,12 @@ incus exec boss -- systemctl start boss
 
 ---
 
-## 10. Known limitations
+## 11. Known limitations
 
 - `StartUpOnOff` is in-memory only (not persisted across restarts).
-- Switches only; sensors/other device types are a future addition (one
-  `BridgedDevice`-style impl + registration — see `AGENTS.md`).
+- Switches and dimmable lights only. A light needs Home Assistant's JSON schema and brightness
+  (`"schema":"json"`, `"brightness":true`), as ESPHome announces a dimmable light. Color is not
+  supported, and other lights are refused with a warning in the log.
+- Other device types need one `BridgedDevice` impl and its registration
+  (`src/bridge/device.rs`).
+- A device whose discovery message is removed stays until boss restarts.

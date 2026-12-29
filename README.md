@@ -1,6 +1,6 @@
 # boss
 
-A Matter bridge for Home Assistant MQTT-discovery devices (ESPHome switches).
+A Matter bridge for Home Assistant MQTT-discovery devices (switches and dimmable lights).
 It subscribes to Home Assistant discovery topics, and exposes each discovered
 device as a Matter accessory so they appear in Apple Home / any Matter
 controller. Both directions are wired: controller commands publish to the
@@ -20,13 +20,14 @@ cargo run --features astro-dnssd -- --mqtt-host <broker-host>
 
 # build the deployable static Linux binary:
 rustup target add x86_64-unknown-linux-musl   # one-time
-cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl --features avahi
 ```
 
 On start it prints a Matter QR + pairing code and opens a commissioning window.
 
 ## Status
 
-Switches (On/Off) over a dynamic, fixed-capacity device pool. Sensors and other
-device types are a planned extension (one trait impl + registration). Deployed
+Switches (On/Off) and dimmable lights over a dynamic, fixed-capacity device pool.
+Sensors and other device types are a planned extension (one trait impl +
+registration). Deployed
 and commissioned into Apple Home from an Incus container — see `DEPLOYMENT.md`.

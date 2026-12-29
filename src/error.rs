@@ -4,6 +4,7 @@
 //! external input (malformed MQTT payloads, broker hiccups); we surface it.
 
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 /// All the ways an operation in `boss` can fail.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +26,14 @@ pub enum Error {
     #[error("no device type registered for component `{0}`")]
     UnknownComponent(String),
 
+    /// A device sent a state that its type does not know.
+    #[error("invalid state `{payload}`: {reason}")]
+    State { payload: String, reason: String },
+
+    /// The list of endpoint numbers cannot be read, saved or extended.
+    #[error("endpoint list `{}`: {reason}", path.display())]
+    Endpoints { path: PathBuf, reason: String },
+
     /// The MQTT client failed (connect, subscribe, publish, …).
     #[error("mqtt error: {0}")]
     Mqtt(Cow<'static, str>),
@@ -37,6 +46,20 @@ pub enum Error {
 impl Error {
     pub fn config(msg: impl Into<Cow<'static, str>>) -> Self {
         Error::Config(msg.into())
+    }
+
+    pub fn state(payload: &[u8], reason: impl ToString) -> Self {
+        Error::State {
+            payload: String::from_utf8_lossy(payload).into_owned(),
+            reason: reason.to_string(),
+        }
+    }
+
+    pub fn endpoints(path: &Path, reason: impl ToString) -> Self {
+        Error::Endpoints {
+            path: path.to_owned(),
+            reason: reason.to_string(),
+        }
     }
 
     pub fn mqtt(msg: impl Into<Cow<'static, str>>) -> Self {

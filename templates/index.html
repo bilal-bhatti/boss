@@ -57,7 +57,7 @@ footer{margin-top:1.75rem;text-align:center;color:#aab4c4;font-size:.78rem}
             <span class="dot {% if d.reachable %}ok{% else %}down{% endif %}"></span>
             <span class="name">{{ d.name }}</span>
             {% if !d.reachable %}<span class="badge b-down">offline</span>
-            {% else if d.on %}<span class="badge b-on">ON</span>
+            {% else if d.on %}<span class="badge b-on">ON{% if let Some(percent) = d.brightness %} {{ percent }}%{% endif %}</span>
             {% else %}<span class="badge b-off">OFF</span>{% endif %}
           </div>
           <dl>

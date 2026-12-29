@@ -1,5 +1,5 @@
 //! Entry point: connect to MQTT, stand up the Matter node, and bridge
-//! discovered Home Assistant switches into it.
+//! discovered Home Assistant devices into it.
 
 use core::pin::pin;
 use std::net::UdpSocket;
@@ -30,10 +30,12 @@ use rs_matter::utils::select::Coalesce;
 use rs_matter::utils::storage::pooled::PooledBuffers;
 use rs_matter::{Matter, MATTER_PORT};
 
+use boss::bridge::device::REGISTRY;
+use boss::bridge::endpoints::Endpoints;
 use boss::bridge::node::AGGREGATOR_ENDPOINT;
 use boss::bridge::{Bridge, RootEndpoints};
 use boss::config::Config;
-use boss::discovery::{DiscoveryTopic, SwitchConfig};
+use boss::discovery::DiscoveryTopic;
 use boss::mqtt::{self, Incoming};
 
 mod mdns;
@@ -65,7 +67,12 @@ fn run() -> Result<(), Error> {
         log::error!("{e}");
         ErrorCode::StdIoError
     })?;
-    let discovery = cfg.discovery_filter("switch");
+    let discovery = REGISTRY.map(|(component, _)| cfg.discovery_filter(component));
+
+    let endpoints = Endpoints::load(&cfg.state_dir).map_err(|e| {
+        log::error!("{e}");
+        ErrorCode::StdIoError
+    })?;
 
     // --- Matter plumbing (mirrors the rs-matter bridge example) ---
     let mut matter = Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
@@ -83,7 +90,7 @@ fn run() -> Result<(), Error> {
     let mut rand = crypto.rand()?;
 
     // --- The bridge + handler tree ---
-    let bridge = Bridge::new(client, &mut rand);
+    let bridge = Bridge::new(client, endpoints, &mut rand);
 
     // Root + aggregator handlers; everything else falls through to the bridge.
     let root = endpoints::EthSysHandlerBuilder::new()
@@ -154,7 +161,7 @@ fn run() -> Result<(), Error> {
 async fn run_resubscribe(
     bridge: &Bridge,
     connected: async_channel::Receiver<()>,
-    discovery: &str,
+    discovery: &[String],
 ) -> Result<(), Error> {
     while connected.recv().await.is_ok() {
         bridge.resubscribe(discovery);
@@ -204,17 +211,19 @@ async fn run_router(
 ) -> Result<(), Error> {
     while let Ok(msg) = incoming.recv().await {
         match DiscoveryTopic::parse(&cfg.discovery_prefix, &msg.topic) {
-            Ok(topic) if topic.component == "switch" => {
-                match SwitchConfig::parse(&msg.topic, &msg.payload) {
-                    Ok(sw) => {
-                        if let Err(e) = bridge.add_switch(&sw) {
-                            log::warn!("{e}");
-                        }
-                    }
-                    Err(e) => log::warn!("{e}"),
+            // Home Assistant's way to remove a device.
+            Ok(_) if msg.payload.is_empty() => {
+                log::info!(
+                    "`{}` was removed; restart boss to drop its device",
+                    msg.topic
+                );
+            }
+            Ok(topic) => {
+                if let Err(e) = bridge.add_device(topic.component, &msg.topic, &msg.payload) {
+                    log::warn!("{e}");
                 }
             }
-            _ => bridge.deliver(&msg.topic, &msg.payload).await,
+            Err(_) => bridge.deliver(&msg.topic, &msg.payload),
         }
     }
     log::info!("mqtt stream ended");

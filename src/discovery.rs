@@ -10,6 +10,9 @@
 //! `<component>` (e.g. `switch`) selects which device type handles the
 //! payload — see the `BridgedDevice` registry.
 
+use std::num::NonZeroU16;
+
+use serde::de::{DeserializeOwned, Error as _};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -81,17 +84,17 @@ pub struct DeviceInfo {
     pub connections: Vec<(String, String)>,
 }
 
-/// The discovery payload for a `switch` component.
+/// The discovery fields every component has. A `switch` has no others that matter.
 ///
 /// Only the fields the bridge needs; serde ignores the rest. Uses HA's
 /// abbreviated keys as seen on the wire from ESPHome.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct SwitchConfig {
+pub struct EntityConfig {
     pub name: String,
-    /// `stat_t` — topic carrying `ON`/`OFF`.
+    /// `stat_t`: topic carrying the state.
     #[serde(rename = "stat_t")]
     pub state_topic: String,
-    /// `cmd_t` — topic accepting `ON`/`OFF`.
+    /// `cmd_t`: topic accepting commands.
     #[serde(rename = "cmd_t")]
     pub command_topic: String,
     /// `avty_t` — topic carrying `online`/`offline`.
@@ -104,13 +107,56 @@ pub struct SwitchConfig {
     pub device: DeviceInfo,
 }
 
-impl SwitchConfig {
+impl EntityConfig {
     pub fn parse(topic: &str, payload: &[u8]) -> Result<Self> {
-        serde_json::from_slice(payload).map_err(|source| Error::Discovery {
-            topic: topic.to_owned(),
-            source,
-        })
+        parse(topic, payload)
     }
+}
+
+/// The discovery payload of a dimmable `light`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LightConfig {
+    #[serde(flatten)]
+    pub entity: EntityConfig,
+    #[serde(rename = "schema")]
+    _schema: Schema,
+    #[serde(default)]
+    brightness: bool,
+    /// `bri_scl`: the brightness that means 100%.
+    #[serde(rename = "bri_scl", default = "default_brightness_scale")]
+    pub brightness_scale: NonZeroU16,
+}
+
+/// The payload formats of lights that boss knows. ESPHome uses `json`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Schema {
+    Json,
+}
+
+/// Home Assistant's default.
+fn default_brightness_scale() -> NonZeroU16 {
+    NonZeroU16::new(255).expect("not zero")
+}
+
+impl LightConfig {
+    pub fn parse(topic: &str, payload: &[u8]) -> Result<Self> {
+        let light: LightConfig = parse(topic, payload)?;
+        if !light.brightness {
+            return Err(Error::Discovery {
+                topic: topic.to_owned(),
+                source: serde_json::Error::custom("a light without `brightness` is not supported"),
+            });
+        }
+        Ok(light)
+    }
+}
+
+fn parse<T: DeserializeOwned>(topic: &str, payload: &[u8]) -> Result<T> {
+    serde_json::from_slice(payload).map_err(|source| Error::Discovery {
+        topic: topic.to_owned(),
+        source,
+    })
 }
 
 #[cfg(test)]
@@ -123,7 +169,7 @@ mod tests {
 
     #[test]
     fn parses_switch_payload() {
-        let c = SwitchConfig::parse("homeassistant/switch/x/y/config", EXAMPLE_SWITCH).unwrap();
+        let c = EntityConfig::parse("homeassistant/switch/x/y/config", EXAMPLE_SWITCH).unwrap();
         assert_eq!(c.name, "Example Lamp Switch");
         assert_eq!(
             c.command_topic,
@@ -142,7 +188,29 @@ mod tests {
 
     #[test]
     fn rejects_garbage_payload() {
-        assert!(SwitchConfig::parse("t", b"not json").is_err());
+        assert!(EntityConfig::parse("t", b"not json").is_err());
+    }
+
+    #[test]
+    fn accepts_only_dimmable_json_lights() {
+        // The fields ESPHome adds for a light, see its `mqtt_light.cpp`.
+        const ESPHOME: &str =
+            r#""schema":"json","supported_color_modes":["brightness"],"brightness":true"#;
+        let parse = |fields: &str| {
+            let payload = format!(
+                r#"{{{fields},"name":"n","stat_t":"s","cmd_t":"c","uniq_id":"u","dev":{{}}}}"#
+            );
+            LightConfig::parse("t", payload.as_bytes())
+        };
+        let light = parse(ESPHOME).unwrap();
+        assert_eq!(light.brightness_scale.get(), 255);
+        assert_eq!(light.entity.command_topic, "c");
+        let scaled = parse(&format!(r#"{ESPHOME},"bri_scl":99"#)).unwrap();
+        assert_eq!(scaled.brightness_scale.get(), 99);
+
+        assert!(parse(r#""schema":"json","supported_color_modes":["onoff"]"#).is_err());
+        assert!(parse(r#""schema":"template","brightness":true"#).is_err());
+        assert!(parse(r#""brightness":true"#).is_err());
     }
 
     #[test]
