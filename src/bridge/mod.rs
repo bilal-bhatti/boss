@@ -26,6 +26,7 @@ use rs_matter::dm::clusters::decl::{
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _, DescHandler};
 use rs_matter::dm::clusters::groups::{ClusterHandler as _, GroupsHandler};
+use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::dm::{
     Async, AsyncHandler, AttrId, ClusterId, Dataver, EndptId, HandlerContext, InvokeContext,
     InvokeReply, MatchContext, Matcher, Metadata, Node, ReadContext, ReadReply, WriteContext,
@@ -44,9 +45,7 @@ const GROUPS_ID: ClusterId = GroupsHandler::CLUSTER.id;
 const BRIDGED_ID: ClusterId = BridgedHandler::CLUSTER.id;
 const ONOFF_ID: ClusterId = <MqttOnOff as OnOffHooks>::CLUSTER.id;
 
-// The aggregator (endpoint 1) descriptor's PartsList enumerates the bridged
-// endpoints; notifying a change to it makes controllers pick up new devices
-// without waiting for their own re-read.
+// Lists the device endpoints on both the root and the aggregator descriptor.
 const PARTS_LIST_ATTR: AttrId = descriptor::AttributeId::PartsList as AttrId;
 
 /// A read-only snapshot of one bridged device, rendered by the status page.
@@ -112,10 +111,10 @@ pub struct Bridge {
     slots: Vec<Slot>,
     client: MqttClient,
     routes: Mutex<Routes>,
-    /// Signalled when a device is added, so `run` can push a PartsList report.
-    /// Bounded at 1 — coalesced bursts still result in one re-read.
-    added_tx: Sender<()>,
-    added_rx: Receiver<()>,
+    /// Endpoints of added devices, which `run` reports to controllers. Each slot
+    /// is activated at most once, so `MAX_DEVICES` entries cannot overflow.
+    added_tx: Sender<EndptId>,
+    added_rx: Receiver<EndptId>,
 }
 
 impl Bridge {
@@ -124,7 +123,7 @@ impl Bridge {
         for i in 0..MAX_DEVICES {
             slots.push(Slot::new(i, client.clone(), rand));
         }
-        let (added_tx, added_rx) = async_channel::bounded(1);
+        let (added_tx, added_rx) = async_channel::bounded(MAX_DEVICES);
         Bridge {
             slots,
             client,
@@ -176,10 +175,9 @@ impl Bridge {
         }
         drop(routes);
 
-        // Ask `run` to push an aggregator PartsList report so controllers pick
-        // up the new endpoint immediately. Bounded(1): if one is already
-        // pending, a single re-read still reflects all adds since.
-        let _ = self.added_tx.try_send(());
+        self.added_tx
+            .try_send(device_endpoint(index))
+            .expect("one entry per slot");
 
         log::info!(
             "bridged switch `{}` -> endpoint {}",
@@ -390,17 +388,17 @@ impl AsyncHandler for Bridge {
 }
 
 impl Bridge {
-    /// Push an aggregator PartsList report whenever a device is added, so
-    /// controllers re-read and discover the new endpoint without delay.
+    /// Report every added device to the subscribed controllers: all attributes of
+    /// its endpoint, and the two `PartsList`s that now include it.
     async fn notify_added(&self, ctx: &impl HandlerContext) -> Result<(), Error> {
-        loop {
-            if self.added_rx.recv().await.is_err() {
-                // Sender dropped; nothing more will arrive, but we must not return.
-                core::future::pending::<()>().await;
-            }
+        while let Ok(endpoint) = self.added_rx.recv().await {
+            ctx.notify_endpoint_changed(endpoint);
+            ctx.notify_attr_changed(ROOT_ENDPOINT_ID, DESC_ID, PARTS_LIST_ATTR);
             ctx.notify_attr_changed(AGGREGATOR_ENDPOINT, DESC_ID, PARTS_LIST_ATTR);
-            log::debug!("pushed aggregator PartsList change");
+            log::info!("reporting new endpoint {endpoint} to subscribed controllers");
         }
+        // Returning would end the data model's run loop.
+        core::future::pending().await
     }
 }
 
