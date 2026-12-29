@@ -10,9 +10,9 @@ use tokio::time::{sleep_until, Instant};
 use tracing::{info, warn};
 
 use crate::cli::Target;
-use crate::discovery::{Discovery, OFF, OFFLINE, ON, ONLINE};
+use crate::discovery::{Discovery, OFFLINE, ONLINE};
 use crate::mqtt::{Broker, Connection, Incoming};
-use crate::switch::Switch;
+use crate::switch::{State, Switch};
 
 /// How often to ask a node for its state when it reports nothing by itself. This also
 /// notices a node that lost power.
@@ -35,7 +35,7 @@ pub struct Announced {
     mqtt: Connection,
     connected: bool,
     /// The last known state.
-    on: Option<bool>,
+    state: Option<State>,
     misses: u32,
     next_poll: Instant,
     /// Until then the node is carrying out a command, and its reports are ignored.
@@ -52,7 +52,7 @@ impl Announced {
             discovery,
             mqtt,
             connected: false,
-            on: None,
+            state: None,
             // Offline until the node answers.
             misses: MAX_MISSES,
             next_poll: now,
@@ -60,9 +60,9 @@ impl Announced {
         }
     }
 
-    /// Runs until `reports` closes, then publishes `offline`. `reports` carries whether
-    /// the node said it is on.
-    pub async fn run(mut self, mut reports: mpsc::UnboundedReceiver<bool>) {
+    /// Runs until `reports` closes, then publishes `offline`. `reports` carries what the
+    /// node says about itself.
+    pub async fn run(mut self, mut reports: mpsc::UnboundedReceiver<State>) {
         self.serve(&mut reports).await;
         // Without a connection there is nobody to tell, and the broker has already
         // published the last will.
@@ -74,11 +74,11 @@ impl Announced {
         }
     }
 
-    async fn serve(&mut self, reports: &mut mpsc::UnboundedReceiver<bool>) {
+    async fn serve(&mut self, reports: &mut mpsc::UnboundedReceiver<State>) {
         loop {
             tokio::select! {
                 report = reports.recv() => match report {
-                    Some(on) => self.reported(on).await,
+                    Some(state) => self.reported(state).await,
                     None => return,
                 },
                 incoming = self.mqtt.next() => match incoming {
@@ -110,9 +110,9 @@ impl Announced {
             return;
         }
         let d = &self.discovery;
-        if let Some(on) = self.on {
+        if let Some(state) = self.state {
             self.mqtt
-                .publish_retained(&d.state_topic, if on { ON } else { OFF })
+                .publish_retained(&d.state_topic, &d.state(state))
                 .await;
         }
         self.mqtt
@@ -128,31 +128,38 @@ impl Announced {
         }
     }
 
-    async fn reported(&mut self, on: bool) {
+    async fn reported(&mut self, reported: State) {
         if Instant::now() < self.settled {
             return;
         }
-        info!("{}: is {}", self.discovery.id, if on { ON } else { OFF });
-        self.heard(on, POLL).await;
+        let before = self.state;
+        self.heard(reported, POLL).await;
+        if self.state != before && self.switch.is_dimmer() {
+            // The level can be from the middle of a ramp.
+            self.next_poll = Instant::now() + SETTLE_DIMMER;
+        }
     }
 
     async fn message(&mut self, payload: &[u8], retained: bool) {
         let id = &self.discovery.id;
+        let text = String::from_utf8_lossy(payload);
         if retained {
             // Replayed on every reconnect, so it says nothing about what is wanted now.
             warn!("{id}: ignored a retained command");
             return;
         }
-        let (target, on) = match payload {
-            b"ON" => (Target::On, true),
-            b"OFF" => (Target::Off, false),
-            _ => {
-                let payload = String::from_utf8_lossy(payload);
-                warn!("{id}: ignored unknown command `{payload}`");
-                return;
-            }
+        let Some(target) = self.discovery.command(payload) else {
+            warn!("{id}: ignored unknown command `{text}`");
+            return;
         };
-        info!("{id}: command {}", if on { ON } else { OFF });
+        info!("{id}: command {text}");
+        let wanted = State {
+            on: target != Target::Off,
+            level: match target {
+                Target::Level(level) => Some(level),
+                Target::On | Target::Off => None,
+            },
+        };
         match self.switch.set(target).await {
             Ok(()) => {
                 let settle = if self.switch.is_dimmer() {
@@ -161,7 +168,7 @@ impl Announced {
                     SETTLE_SWITCH
                 };
                 self.settled = Instant::now() + settle;
-                self.heard(on, settle).await;
+                self.heard(wanted, settle).await;
             }
             Err(e) => self.missed(&e).await,
         }
@@ -175,8 +182,16 @@ impl Announced {
         }
     }
 
-    async fn heard(&mut self, on: bool, next_poll: Duration) {
-        self.on = Some(on);
+    /// Publishes a new state. Without a level the last known one still applies.
+    async fn heard(&mut self, new: State, next_poll: Duration) {
+        let state = State {
+            on: new.on,
+            level: new.level.or(self.state.and_then(|s| s.level)),
+        };
+        if self.state != Some(state) {
+            info!("{}: is {}", self.discovery.id, self.discovery.state(state));
+        }
+        self.state = Some(state);
         self.misses = 0;
         self.next_poll = Instant::now() + next_poll;
         self.publish().await;

@@ -1,4 +1,5 @@
-//! Reads a Z-Wave JS UI store backup (`store-backup_<date>.zip`).
+//! Reads a Z-Wave JS UI store backup (`store-backup_<date>.zip`), to import the node names
+//! from it.
 //!
 //! Two kinds of file in it matter here:
 //! - `nodes.json`: `{"0x<home id>": {"<node id>": {"name", "loc", ..}}}`. Nodes nobody
@@ -161,41 +162,6 @@ impl Backup {
     }
 }
 
-impl Network {
-    /// `5`, or `5 (Kitchen)` for a named node.
-    pub fn label(&self, node: NodeId) -> String {
-        match self.nodes.get(&node).and_then(|n| n.name.as_deref()) {
-            Some(name) => format!("{node} ({name})"),
-            None => node.to_string(),
-        }
-    }
-
-    /// Resolves a node id or a name. Names ignore case.
-    pub fn find(&self, node: &str) -> Result<NodeId> {
-        if let Ok(id) = node.parse() {
-            return Ok(id);
-        }
-        let matches: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| {
-                n.name
-                    .as_ref()
-                    .is_some_and(|name| name.to_lowercase() == node.to_lowercase())
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        match matches.as_slice() {
-            [id] => Ok(*id),
-            [] => Err(Error::UnknownName(node.to_owned())),
-            _ => Err(Error::AmbiguousName {
-                name: node.to_owned(),
-                nodes: matches,
-            }),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,23 +210,7 @@ mod tests {
             }
         );
         assert!(network.nodes[&6].secure);
-        assert_eq!(network.find("kitchen").unwrap(), 5);
-        assert_eq!(network.find("6").unwrap(), 6);
-        assert!(network.find("Hall").is_err());
         assert!(backup.network(1).is_err());
-    }
-
-    #[test]
-    fn a_name_used_twice_is_refused() {
-        let backup = Backup::from_zip(zip(&[(
-            "nodes.json",
-            r#"{"0x1":{"5":{"name":"Lamp"},"6":{"name":"lamp"}}}"#,
-        )]))
-        .unwrap();
-        assert!(matches!(
-            backup.network(1).unwrap().find("Lamp"),
-            Err(Error::AmbiguousName { .. })
-        ));
     }
 
     #[test]

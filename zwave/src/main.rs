@@ -1,6 +1,6 @@
 //! Connects the switches paired with a Z-Wave USB stick to MQTT, where boss picks them up.
-//! Also has commands to test the stick and the nodes by hand. A Z-Wave JS UI backup
-//! supplies the node names.
+//! Also has commands to test the stick and the nodes by hand. The node names are imported
+//! once from a Z-Wave JS UI backup.
 //!
 //! It never includes, excludes or resets anything. See `docs/zwave.md`.
 
@@ -10,12 +10,13 @@ mod cli;
 mod discovery;
 mod error;
 mod mqtt;
+mod names;
 mod serve;
 mod session;
 mod switch;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -69,34 +70,34 @@ async fn run(args: Args) -> Result<()> {
         }
         Command::Identify => identify(&args.port, backup).await,
         Command::Nodes => {
-            let (session, network) = open(args.port, args.store, backup).await?;
-            nodes(session, &network).await
+            let session = open(args.port, args.store, backup).await?;
+            nodes(session).await
         }
         Command::Set { node, target } => {
-            let (session, network) = open(args.port, args.store, backup).await?;
-            set(session, &network, &node, target).await
+            let session = open(args.port, args.store, backup).await?;
+            set(session, &node, target).await
         }
         Command::Ping(node) => {
-            let (session, network) = open(args.port, args.store, backup).await?;
-            ping(session, &network, &node).await
+            let session = open(args.port, args.store, backup).await?;
+            ping(session, &node).await
         }
         Command::Listen => {
-            let (session, network) = open(args.port, args.store, backup).await?;
-            listen(session, &network).await
+            let session = open(args.port, args.store, backup).await?;
+            listen(session).await
         }
         Command::Serve => {
-            let (session, network) = open(args.port, args.store, backup).await?;
-            serve::serve(session, &network, &args.broker).await
+            let session = open(args.port, args.store, backup).await?;
+            serve::serve(session, &args.broker).await
         }
     }
 }
 
-/// Starts the host stack. The returned network is empty without a backup.
-async fn open(port: String, store: PathBuf, backup: Option<Backup>) -> Result<(Session, Network)> {
+/// Starts the host stack and imports the names of the backup, if there is one.
+async fn open(port: String, store: PathBuf, backup: Option<Backup>) -> Result<Session> {
     let stream = zwave_serial::port::open(&port)
         .await
         .map_err(|source| Error::Open { port, source })?;
-    let session = Session::start(stream, Some(store)).await?;
+    let session = Session::start(stream, Some(store.clone())).await?;
     let info = session.info();
     println!(
         "home {:08x}, stick is node {}, {}, {} paired node(s)",
@@ -105,26 +106,26 @@ async fn open(port: String, store: PathBuf, backup: Option<Backup>) -> Result<(S
         info.library_version,
         info.nodes.len()
     );
-    let network = match backup {
-        Some(backup) => {
-            let network = backup.network(info.home_id)?.clone();
-            compare(&network, &info);
-            network
-        }
-        None => Network::default(),
-    };
-    Ok((session, network))
+    if let Some(backup) = backup {
+        import(&session, backup.network(info.home_id)?, &store)?;
+    }
+    Ok(session)
+}
+
+fn import(session: &Session, network: &Network, store: &Path) -> Result<()> {
+    session.import(network)?;
+    compare(network, &session.info(), &session.nodes());
+    println!("names saved in {}", store.display());
+    Ok(())
 }
 
 /// Prints where the backup and the stick disagree.
-fn compare(network: &Network, info: &ControllerInfo) {
+fn compare(network: &Network, info: &ControllerInfo, nodes: &[NodeRecord]) {
     println!("backup is for this network");
-    for &node in network.nodes.keys() {
-        if node != info.node_id && !info.nodes.contains(&node) {
-            println!(
-                "node {}: in the backup, not on the stick",
-                network.label(node)
-            );
+    for (node, saved) in &network.nodes {
+        if *node != info.node_id && !info.nodes.contains(node) {
+            let name = saved.name.as_deref().unwrap_or("no name");
+            println!("node {node} ({name}): in the backup, not on the stick");
         }
     }
     for node in &info.nodes {
@@ -132,7 +133,7 @@ fn compare(network: &Network, info: &ControllerInfo) {
             None => println!("node {node}: on the stick, not in the backup"),
             Some(saved) if saved.secure => println!(
                 "node {}: paired with security, so this tool cannot switch it",
-                network.label(*node)
+                names::label(nodes, *node)
             ),
             Some(_) => {}
         }
@@ -200,7 +201,7 @@ fn or_unknown(value: Option<String>) -> String {
     value.unwrap_or_else(|| "unknown".to_owned())
 }
 
-async fn nodes(mut session: Session, network: &Network) -> Result<()> {
+async fn nodes(mut session: Session) -> Result<()> {
     let failed = session.interview_all().await?;
 
     println!(
@@ -211,24 +212,23 @@ async fn nodes(mut session: Session, network: &Network) -> Result<()> {
         println!(
             "{:>4}  {:<24} {:<8} {:<15} {:<9} {:?}",
             record.id,
-            network
-                .nodes
-                .get(&record.id)
-                .and_then(|n| n.name.as_deref())
-                .unwrap_or("-"),
+            record.name.as_deref().unwrap_or("-"),
             kind(&record),
             product(&record),
             record.firmware.as_deref().unwrap_or("-"),
             session.status(&record).await,
         );
     }
-    print_failed(network, &failed);
+    print_failed(&session.nodes(), &failed);
     session.close()
 }
 
-fn print_failed(network: &Network, failed: &BTreeMap<NodeId, String>) {
+fn print_failed(nodes: &[NodeRecord], failed: &BTreeMap<NodeId, String>) {
     for (&node, reason) in failed {
-        println!("node {}: interview failed: {reason}", network.label(node));
+        println!(
+            "node {}: interview failed: {reason}",
+            names::label(nodes, node)
+        );
     }
 }
 
@@ -251,9 +251,9 @@ fn product(record: &NodeRecord) -> String {
     })
 }
 
-async fn set(mut session: Session, network: &Network, node: &str, target: Target) -> Result<()> {
+async fn set(mut session: Session, node: &str, target: Target) -> Result<()> {
     let started = Instant::now();
-    let node = network.find(node)?;
+    let node = names::find(&session.nodes(), node)?;
     if let Some(reason) = session.wait_interviewed([node]).await?.remove(&node) {
         return Err(Error::Interview { node, reason });
     }
@@ -264,25 +264,27 @@ async fn set(mut session: Session, network: &Network, node: &str, target: Target
         .ok_or(zwave_host::Error::UnknownNode(node))?;
     let switch = session.switch(record)?;
     switch.set(target).await?;
-    println!("node {} acknowledged {target:?}", network.label(node));
+    let label = names::label(&nodes, node);
+    println!("node {label} acknowledged {target:?}");
     session
-        .events_for(RAMP, |e| print_event(started, network, &e))
+        .events_for(RAMP, |e| print_event(started, &nodes, &e))
         .await?;
-    println!("asking node {} for its state", network.label(node));
+    println!("asking node {label} for its state");
     switch.refresh().await?;
     session
-        .events_for(ANSWER, |e| print_event(started, network, &e))
+        .events_for(ANSWER, |e| print_event(started, &nodes, &e))
         .await?;
     session.close()
 }
 
-async fn ping(mut session: Session, network: &Network, node: &str) -> Result<()> {
-    let node = network.find(node)?;
+async fn ping(mut session: Session, node: &str) -> Result<()> {
+    let node = names::find(&session.nodes(), node)?;
     if !session.nodes().iter().any(|r| r.id == node) {
         return Err(zwave_host::Error::UnknownNode(node).into());
     }
     // An interview keeps the stick busy, which would show up as missed pings.
-    print_failed(network, &session.interview_all().await?);
+    let failed = session.interview_all().await?;
+    print_failed(&session.nodes(), &failed);
     let mut answered = 0;
     for n in 1..=PINGS {
         let started = Instant::now();
@@ -296,17 +298,18 @@ async fn ping(mut session: Session, network: &Network, node: &str) -> Result<()>
     }
     println!(
         "node {} answered {answered} of {PINGS} pings",
-        network.label(node)
+        names::label(&session.nodes(), node)
     );
     session.close()
 }
 
-async fn listen(mut session: Session, network: &Network) -> Result<()> {
+async fn listen(mut session: Session) -> Result<()> {
     let started = Instant::now();
+    let nodes = session.nodes();
     println!("listening, Ctrl-C to stop");
     loop {
         tokio::select! {
-            event = session.next_event() => print_event(started, network, &event?),
+            event = session.next_event() => print_event(started, &nodes, &event?),
             signal = tokio::signal::ctrl_c() => {
                 signal.map_err(Error::Signal)?;
                 return session.close();
@@ -315,12 +318,12 @@ async fn listen(mut session: Session, network: &Network) -> Result<()> {
     }
 }
 
-fn print_event(started: Instant, network: &Network, event: &Event) {
+fn print_event(started: Instant, nodes: &[NodeRecord], event: &Event) {
     let at = started.elapsed().as_secs_f32();
     match event {
         Event::Value(v) => println!(
             "{at:8.2}s  node {} {} = {:?}",
-            network.label(v.id.node),
+            names::label(nodes, v.id.node),
             v.id.key(),
             v.value
         ),

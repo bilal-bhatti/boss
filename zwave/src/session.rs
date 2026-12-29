@@ -12,6 +12,7 @@ use zwave_host::{
 };
 use zwave_serial::port::Port;
 
+use crate::backup::Network;
 use crate::error::{Error, Result};
 use crate::switch::Switch;
 
@@ -41,6 +42,18 @@ impl Session {
 
     pub fn nodes(&self) -> Vec<NodeRecord> {
         self.controller.nodes()
+    }
+
+    /// Writes the names in a backup of this network to the store. A node without a name in
+    /// the backup loses the one it had.
+    pub fn import(&self, network: &Network) -> Result<()> {
+        for record in self.nodes() {
+            if let Some(saved) = network.nodes.get(&record.id) {
+                let (name, location) = (saved.name.clone(), saved.location.clone());
+                self.controller.set_name(record.id, name, location)?;
+            }
+        }
+        Ok(self.controller.flush()?)
     }
 
     /// Whether a node acknowledges an empty frame.
@@ -157,8 +170,9 @@ fn has_gaps(record: &NodeRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::SavedNode;
     use crate::cli::Target;
-    use crate::switch::reported_on;
+    use crate::switch;
     use zwave_sim::node::NodeSpec;
     use zwave_sim::{SimConfig, SimHandle, Simulator};
 
@@ -184,12 +198,12 @@ mod tests {
             session
                 .events_for(Duration::from_millis(200), |e| {
                     if let Event::Value(v) = e {
-                        reported = reported_on(&v).or(reported);
+                        reported = switch::reported(&v).or(reported);
                     }
                 })
                 .await
                 .unwrap();
-            assert_eq!(reported, Some(on));
+            assert_eq!(reported.map(|state| state.on), Some(on));
         }
         assert!(matches!(
             switch.set(Target::Level(50)).await,
@@ -230,6 +244,37 @@ mod tests {
         assert_eq!(session.nodes().remove(0).manufacturer, None);
         assert_eq!(session.interview_all().await.unwrap(), BTreeMap::new());
         assert_eq!(session.nodes().remove(0).manufacturer, known);
+        session.close().unwrap();
+        std::fs::remove_file(store).unwrap();
+    }
+
+    #[tokio::test]
+    async fn imported_names_outlive_the_backup() {
+        let store =
+            std::env::temp_dir().join(format!("boss-zwave-names-{}.json", std::process::id()));
+        let (host, stick) = tokio::io::duplex(4096);
+        let sim = Simulator::new(SimConfig::default())
+            .with_joined_node(NodeSpec::switch("lamp"))
+            .spawn(stick);
+        let session = Session::start(host, Some(store.clone())).await.unwrap();
+        let saved = SavedNode {
+            name: Some("Hall".to_owned()),
+            ..Default::default()
+        };
+        let network = Network {
+            nodes: BTreeMap::from([(LAMP, saved)]),
+        };
+        session.import(&network).unwrap();
+        // Dropped without `close`: the import itself must have written the store.
+        drop(session);
+
+        let (host, stick) = tokio::io::duplex(4096);
+        sim.attach(stick).await;
+        let mut session = Session::start(host, Some(store.clone())).await.unwrap();
+        session.wait_interviewed([LAMP]).await.unwrap();
+        session.controller.reinterview(LAMP).unwrap();
+        session.wait_interviewed([LAMP]).await.unwrap();
+        assert_eq!(session.nodes().remove(0).name.as_deref(), Some("Hall"));
         session.close().unwrap();
         std::fs::remove_file(store).unwrap();
     }

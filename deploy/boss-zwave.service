@@ -1,0 +1,23 @@
+[Unit]
+Description=boss-zwave - Z-Wave USB stick to MQTT, for boss
+After=network-online.target
+Wants=network-online.target
+# The loss of the stick ends the process. Keep retrying until the stick is back.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# BOSS_ZWAVE_* and RUST_LOG. Every variable in ExecStart must be set there.
+EnvironmentFile=/etc/default/boss-zwave
+ExecStart=/usr/local/bin/boss-zwave --port ${BOSS_ZWAVE_PORT} --store /var/lib/boss-zwave/nodes.json --mqtt-host ${BOSS_ZWAVE_MQTT_HOST} --mqtt-port ${BOSS_ZWAVE_MQTT_PORT} serve
+Restart=on-failure
+RestartSec=5
+
+DynamicUser=yes
+# The group that owns the serial port: uucp on Arch, dialout on Debian.
+SupplementaryGroups=uucp
+# Holds the node names and interview results.
+StateDirectory=boss-zwave
+
+[Install]
+WantedBy=multi-user.target

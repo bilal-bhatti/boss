@@ -28,7 +28,7 @@ pub enum Error {
     #[error("the stick's network is {stick:08x}, but the backup is for {backup}")]
     OtherNetwork { stick: u32, backup: String },
 
-    #[error("no node is named `{0}`; use a node id, or pass the backup with --backup")]
+    #[error("no node is named `{0}`; use a node id, or import the names with --backup")]
     UnknownName(String),
 
     #[error("nodes {nodes:?} are all named `{name}`; use the node id")]

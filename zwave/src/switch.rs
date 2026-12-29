@@ -15,6 +15,14 @@ pub const MULTILEVEL_SWITCH: u16 = 0x26;
 /// The pause before a failed command is sent once more.
 const RESEND_DELAY: Duration = Duration::from_millis(500);
 
+/// Whether a node is on, and how bright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub on: bool,
+    /// 1 to 99, if known. While the node is off, the level it turns on at.
+    pub level: Option<u8>,
+}
+
 pub struct Switch {
     controller: Controller,
     id: ValueId,
@@ -88,15 +96,19 @@ fn value_id(record: &NodeRecord) -> Result<ValueId> {
     })
 }
 
-/// Whether a report says that the node is on. `None` if it is about something else.
-pub fn reported_on(update: &ValueUpdate) -> Option<bool> {
+/// The state in a node's report. `None` if the report is about something else.
+pub fn reported(update: &ValueUpdate) -> Option<State> {
     let id = &update.id;
     let is_state = id.endpoint == 0
         && id.property == "current"
         && [BASIC, BINARY_SWITCH, MULTILEVEL_SWITCH].contains(&id.cc);
     match update.value {
-        ValueKind::Bool(on) if is_state => Some(on),
-        ValueKind::Level(level) if is_state => Some(level > 0),
+        ValueKind::Bool(on) if is_state => Some(State { on, level: None }),
+        // Above 99 the node is on at a level it does not tell.
+        ValueKind::Level(level) if is_state => Some(State {
+            on: level > 0,
+            level: (1..=99).contains(&level).then_some(level),
+        }),
         _ => None,
     }
 }

@@ -1,8 +1,8 @@
 # Z-Wave to MQTT server: findings and plan
 
 Status: `zwave/` builds one binary, `boss-zwave`, with test commands (the probe) and `serve` (the
-MQTT server). The probe switches both paired devices on the real stick. With `serve` on the real
-stick, both appear in boss and in Apple Home. Switching them from Apple Home is not yet confirmed.
+MQTT server). `serve` runs as a systemd service on the host with the real stick, and both paired
+devices work in Apple Home, the dimmer with brightness. [reported]
 
 Goal: `switches ~ USB stick - new binary - MQTT - boss - Apple Home`. The new binary lives in
 this repo, separate from `boss`. It replaces Z-Wave JS UI at runtime. Z-Wave JS UI stays
@@ -18,26 +18,36 @@ Stop Z-Wave JS UI first. Go in this order, because the first two commands change
 ```
 boss-zwave --backup <store-backup.zip> backup      # list the backup; stick not used
 boss-zwave --backup <store-backup.zip> identify    # read-only; checks the network matches
-boss-zwave --backup <store-backup.zip> nodes       # interview, ping and list the nodes
-boss-zwave --backup <store-backup.zip> ping "<name or id>"  # 10 pings, to judge the link
-boss-zwave --backup <store-backup.zip> set "<name or id>" on
-boss-zwave --backup <store-backup.zip> listen      # tap the paddles, Ctrl-C to stop
+boss-zwave --backup <store-backup.zip> nodes       # import names, interview, list the nodes
+boss-zwave ping "<name or id>"                     # 10 pings, to judge the link
+boss-zwave set "<name or id>" on
+boss-zwave listen                                  # tap the paddles, Ctrl-C to stop
 ```
 
-`set` works by node id without a backup. `--port` defaults to `/dev/ttyACM0`. `RUST_LOG=debug`
-shows the library's log. The probe has no include, exclude, reset or NVM command.
+`--port` defaults to `/dev/ttyACM0`. `RUST_LOG=debug` shows the library's log. The probe has no
+include, exclude, reset or NVM command.
+
+## The store
+
+`--store` is a JSON file with the node names and interview results. It holds no network keys.
+
+- The names come from a Z-Wave JS UI store backup. Any command that starts the host stack copies
+  them to the store when `--backup` is given, so the backup is needed once. Delete it afterwards: it
+  holds network keys.
+- The default path is in the temp directory, so a reboot deletes it. The service uses
+  `/var/lib/boss-zwave/nodes.json`.
+- To back it up, copy the file. Without it, the interviews run again and the names are lost.
+- The pairings are not in it. They are in the stick's NVM.
 
 ## Running the server
 
 ```
-boss-zwave --backup <store-backup.zip> --mqtt-host <broker ip> --store <file> serve
+boss-zwave --mqtt-host <broker ip> --store <file> serve
 ```
 
 - Use the broker's IP address. The static Linux binary resolves names through DNS and
   `/etc/hosts` only, so a `.local` name fails.
-- Without `--backup` a switch is called `Z-Wave <node id>`.
-- The default store is in the temp directory. Give a persistent path, or a reboot repeats the
-  interviews.
+- A node without a name in the store is called `Z-Wave <node id>`.
 - The loss of the stick ends the process with an error, so a service manager must restart it. The
   loss of the broker does not.
 - The discovery messages are retained. To remove a switch, stop the server and publish an empty
@@ -48,12 +58,50 @@ Behavior:
 - After a command is acknowledged, the new state is published at once. The node is asked again
   after 1 second, or 5 for a dimmer, and its reports in between are ignored: a ramping dimmer
   reports levels that would look like the old state.
+- When a dimmer reports a change by itself, it is asked again after 5 seconds, because the level
+  can be from the middle of a ramp.
 - A command without acknowledgement is sent once more. If that fails too, the last known state is
   published again.
 - Every switch is asked for its state 5 minutes after it was last heard, and 1 minute after a missed
   answer. After 3 missed answers in a row it is `offline`.
 - Retained commands are ignored.
-- Nodes paired with security are skipped.
+- Nodes paired with security cannot be switched. The import lists them. The store does not know
+  them, so `serve` announces one that lists a switch class without security, and it goes `offline`
+  if it does not answer. [unverified]
+
+## Running as a service
+
+`deploy/boss-zwave.service` runs `serve` under systemd on the host with the stick, as an
+unprivileged user in the group `uucp` (Arch). On Debian change that to `dialout`. Only one program
+can use the stick, so stop Z-Wave JS UI and any `boss-zwave` started by hand first.
+
+Copy the binary, both `deploy/boss-zwave.*` files and the store backup to the host. Then, as root
+in that directory:
+
+```
+B=<store-backup.zip>
+install -m 755 boss-zwave /usr/local/bin/
+install -m 644 boss-zwave.service /etc/systemd/system/
+install -D -m 644 boss-zwave.env /etc/default/boss-zwave
+boss-zwave --backup $B --store /var/lib/boss-zwave/nodes.json nodes
+```
+
+The last command imports the names and interviews the nodes. When it lists the nodes with their
+names, delete the backup from the host. systemd gives `/var/lib/boss-zwave` to the service's user at
+the first start.
+
+Set the broker's IP address in `/etc/default/boss-zwave`. Then:
+
+```
+systemctl daemon-reload
+systemctl enable --now boss-zwave
+journalctl -u boss-zwave -f
+```
+
+- To update, stop the service, install the new binary and start the service.
+- After pairing or renaming a device in Z-Wave JS UI, stop the service, repeat the import with a new
+  backup and start the service.
+- For the probe commands, stop the service first and pass its store with `--store`.
 
 ## Building
 
@@ -108,7 +156,6 @@ cargo build --release --target x86_64-unknown-linux-musl
   likely on the 300 series 12724]
 - The 14294 sends Basic Set for "Double Tap" (association group 3). Basic Set is not a state
   report.
-- Node names live in the Z-Wave JS UI store. The probe reads them from a store backup.
 
 ## Z-Wave JS UI store backup [source: v11.29.0]
 
@@ -156,7 +203,7 @@ Alternative: write the Serial API layer from INS12350 / INS13954. Much more work
 
 ## MQTT contract with boss
 
-`src/discovery.rs` defines the payload. For each switch:
+`src/discovery.rs` and `src/bridge/light.rs` define what boss reads. For each switch:
 
 - `<id>` is `zwave_<home id>_<node id>`. It is also the `uniq_id`, so a rename does not change it.
 - Retained config on `homeassistant/switch/<id>/switch/config` with `name`, `stat_t`, `cmd_t`,
@@ -168,20 +215,27 @@ Alternative: write the Serial API layer from INS12350 / INS13954. Much more work
   switch bound. Every switch has its own MQTT connection, whose last will is `offline`.
 - `name` at most 32 bytes (Matter `NodeLabel` limit; boss does not check it). Longer names are cut.
 
+A dimmer is a Home Assistant JSON light. It differs from a switch in this:
+
+- Config on `homeassistant/light/<id>/light/config`, with `"schema":"json"`, `"brightness":true`
+  and `"bri_scl":99` in addition.
+- Topics: `<id>/light/state` and `<id>/light/command`.
+- State: `{"state":"ON","brightness":40}`. The brightness is 1 to 99. With `OFF` it is the level the
+  dimmer turns on at. It is missing until the dimmer has reported one.
+- Command: the same JSON. `ON` without a brightness sends `0xFF`, which means the last level.
+
 boss limits that matter here:
 
 - 16 devices in total, ESPHome switches included.
-- Switches only. A dimmer is announced as a switch: ON sends `0xFF` (the last level), OFF sends
-  `0`. Brightness needs `light` support in boss.
-- Endpoint numbers follow config arrival order and are not persisted, so new switches can shift
-  existing ones after a restart. How Apple Home reacts is unknown. The numbers of three ESPHome
-  and two Z-Wave switches stayed the same over one restart.
+- Switches and dimmable lights only.
+- boss saves the endpoint number of each device (`DEPLOYMENT.md`, "Endpoint numbers"). A dimmer that
+  boss knew as a switch gets a new number as a light, so Apple Home shows it as a new accessory
+  without the old one's room and automations.
 
 ## Steps
 
 1. Probe tool, no MQTT. Done.
-2. MQTT server: discovery, state, commands, reconnects, availability. Runs with the real stick and
-   boss. Left to do: install it as a service.
+2. MQTT server: discovery, state, commands, reconnects, availability. Done, runs as a service.
 3. boss: report a device added at runtime to Matter controllers. boss marked only the aggregator's
    `PartsList` as changed. It now also marks the root's `PartsList` and the new endpoint. A
    simulated controller receives all of it. Both switches appeared in Apple Home some

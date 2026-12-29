@@ -1,10 +1,15 @@
-//! What a switch looks like on MQTT. `docs/zwave.md` specifies the contract with boss.
+//! What a switch or dimmer looks like on MQTT. `docs/zwave.md` specifies the contract with
+//! boss.
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zwave_host::NodeRecord;
 
-pub const ON: &str = "ON";
-pub const OFF: &str = "OFF";
+use crate::cli::Target;
+use crate::switch::State;
+
+const ON: &str = "ON";
+const OFF: &str = "OFF";
 pub const ONLINE: &str = "online";
 pub const OFFLINE: &str = "offline";
 
@@ -14,7 +19,18 @@ const PREFIX: &str = "homeassistant";
 /// The longest name Matter accepts (`NodeLabel`), in bytes.
 const MAX_NAME: usize = 32;
 
-/// The topics of one switch and its discovery payload.
+/// The highest level of a dimmer.
+const MAX_LEVEL: u8 = 99;
+
+/// A dimmer's command or state.
+#[derive(Serialize, Deserialize)]
+struct Light<'a> {
+    state: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brightness: Option<u8>,
+}
+
+/// The topics of one switch or dimmer, and its payloads.
 pub struct Discovery {
     /// Identifies the switch: discovery `uniq_id`, topic prefix and MQTT client id.
     pub id: String,
@@ -23,18 +39,20 @@ pub struct Discovery {
     pub command_topic: String,
     pub availability_topic: String,
     pub config: String,
+    dimmer: bool,
 }
 
 impl Discovery {
     /// Without a name the switch is called `Z-Wave <node id>`.
-    pub fn new(home: u32, record: &NodeRecord, name: Option<&str>) -> Self {
+    pub fn new(home: u32, record: &NodeRecord, dimmer: bool) -> Self {
+        let component = if dimmer { "light" } else { "switch" };
         let id = format!("zwave_{home:08x}_{}", record.id);
-        let name = match name {
+        let name = match &record.name {
             Some(name) => shorten(name).to_owned(),
             None => format!("Z-Wave {}", record.id),
         };
-        let state_topic = format!("{id}/switch/state");
-        let command_topic = format!("{id}/switch/command");
+        let state_topic = format!("{id}/{component}/state");
+        let command_topic = format!("{id}/{component}/command");
         let availability_topic = format!("{id}/status");
         let (manufacturer, model) = record.manufacturer.map_or_else(Default::default, |m| {
             (
@@ -42,7 +60,7 @@ impl Discovery {
                 format!("{:04x}:{:04x}", m.product_type, m.product_id),
             )
         });
-        let config = json!({
+        let mut config = json!({
             "name": name,
             "stat_t": state_topic,
             "cmd_t": command_topic,
@@ -55,15 +73,51 @@ impl Discovery {
                 "mdl": model,
                 "mf": manufacturer,
             },
-        })
-        .to_string();
+        });
+        if dimmer {
+            config["schema"] = json!("json");
+            config["brightness"] = json!(true);
+            config["bri_scl"] = json!(MAX_LEVEL);
+        }
         Discovery {
-            config_topic: format!("{PREFIX}/switch/{id}/switch/config"),
+            config_topic: format!("{PREFIX}/{component}/{id}/{component}/config"),
             id,
             state_topic,
             command_topic,
             availability_topic,
-            config,
+            config: config.to_string(),
+            dimmer,
+        }
+    }
+
+    /// The payload that tells a state.
+    pub fn state(&self, state: State) -> String {
+        let on = if state.on { ON } else { OFF };
+        if !self.dimmer {
+            return on.to_owned();
+        }
+        let light = Light {
+            state: on,
+            brightness: state.level,
+        };
+        serde_json::to_string(&light).expect("the payload has no maps")
+    }
+
+    /// What a command asks for. `None` if it is invalid.
+    pub fn command(&self, payload: &[u8]) -> Option<Target> {
+        let light = if self.dimmer {
+            serde_json::from_slice(payload).ok()?
+        } else {
+            Light {
+                state: std::str::from_utf8(payload).ok()?,
+                brightness: None,
+            }
+        };
+        match (light.state, light.brightness) {
+            (ON, None) => Some(Target::On),
+            (ON, Some(level @ 1..=MAX_LEVEL)) => Some(Target::Level(level)),
+            (OFF, _) => Some(Target::Off),
+            _ => None,
         }
     }
 }
@@ -87,13 +141,14 @@ mod tests {
     #[test]
     fn announces_a_switch_the_way_boss_reads_it() {
         let mut record = NodeRecord::new(5);
+        record.name = Some("Hall".to_owned());
         record.firmware = Some("5.29".to_owned());
         record.manufacturer = Some(Manufacturer {
             manufacturer_id: 0x63,
             product_type: 0x4944,
             product_id: 0x3038,
         });
-        let d = Discovery::new(0xc0ffee1, &record, Some("Hall"));
+        let d = Discovery::new(0xc0ffee1, &record, false);
         assert_eq!(
             d.config_topic,
             "homeassistant/switch/zwave_0c0ffee1_5/switch/config"
@@ -115,6 +170,40 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn announces_a_dimmer_as_a_json_light() {
+        let d = Discovery::new(0xc0ffee1, &NodeRecord::new(5), true);
+        assert_eq!(
+            d.config_topic,
+            "homeassistant/light/zwave_0c0ffee1_5/light/config"
+        );
+        let config: serde_json::Value = serde_json::from_str(&d.config).unwrap();
+        assert_eq!(config["schema"], "json");
+        assert_eq!(config["brightness"], true);
+        assert_eq!(config["bri_scl"], 99);
+        assert_eq!(config["stat_t"], "zwave_0c0ffee1_5/light/state");
+        assert_eq!(config["cmd_t"], "zwave_0c0ffee1_5/light/command");
+    }
+
+    #[test]
+    fn a_dimmer_gets_and_tells_its_level() {
+        let d = Discovery::new(0xc0ffee1, &NodeRecord::new(5), true);
+        let command = |payload: &str| d.command(payload.as_bytes());
+        assert_eq!(command(r#"{"state":"ON"}"#), Some(Target::On));
+        assert_eq!(
+            command(r#"{"state":"ON","brightness":40}"#),
+            Some(Target::Level(40))
+        );
+        assert_eq!(command(r#"{"state":"OFF"}"#), Some(Target::Off));
+        // 100 to 255 have other meanings in Z-Wave.
+        assert_eq!(command(r#"{"state":"ON","brightness":100}"#), None);
+        assert_eq!(command("ON"), None);
+
+        let state = |on, level| d.state(State { on, level });
+        assert_eq!(state(true, Some(40)), r#"{"state":"ON","brightness":40}"#);
+        assert_eq!(state(false, None), r#"{"state":"OFF"}"#);
     }
 
     #[test]

@@ -15,20 +15,22 @@ Commands:
   identify                      Describe the stick. Read-only.
   nodes                         Interview the paired nodes and list them
   set <node> <on|off|0-99>      Switch a node, then print what it reports.
-                                <node> is an id, or a name from the backup.
+                                <node> is an id or a name.
   ping <node>                   Ping a node 10 times, to see how good its link is
   listen                        Print events until Ctrl-C
-  serve                         Announce the switches on MQTT and run them until
-                                Ctrl-C or SIGTERM
+  serve                         Announce the switches and dimmers on MQTT and run them
+                                until Ctrl-C or SIGTERM
 
 All commands but `backup` and `identify` interview nodes they do not know yet. The
 interview adds the stick to association group 1 on each node.
 
 Options:
   --port <path>         Serial port, or tcp://host:port (default: /dev/ttyACM0)
-  --backup <zip>        Z-Wave JS UI store backup (store-backup_<date>.zip). Gives nodes
-                        their names, and is checked against the stick.
-  --store <file>        Interview results (default: <tmp>/boss-zwave/nodes.json)
+  --backup <zip>        Z-Wave JS UI store backup (store-backup_<date>.zip). Checked against
+                        the stick. Every command but `backup` and `identify` copies the
+                        node names to --store, so it is needed only once.
+  --store <file>        Node names and interview results
+                        (default: <tmp>/boss-zwave/nodes.json)
   --mqtt-host <host>    MQTT broker for `serve` (default: localhost)
   --mqtt-port <port>    MQTT broker port (default: 1883)
   --mqtt-user <user>    MQTT username (optional)
