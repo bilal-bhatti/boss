@@ -1,12 +1,12 @@
 # Z-Wave to MQTT server: findings and plan
 
 Status: `zwave/` builds one binary, `boss-zwave`, with test commands (the probe) and `serve` (the
-MQTT server). `serve` runs as a systemd service on the host with the real stick, and both paired
-devices work in Apple Home, the dimmer with brightness. [reported]
+MQTT server). `serve` runs as a systemd service with a real stick. An on/off switch and a dimmer with
+brightness work in Apple Home. [reported]
 
 Goal: `switches ~ USB stick - new binary - MQTT - boss - Apple Home`. The new binary lives in
 this repo, separate from `boss`. It replaces Z-Wave JS UI at runtime. Z-Wave JS UI stays
-installed for pairing and as the fallback.
+installed for pairing and as the fallback. [`pairing.md`](pairing.md) plans pairing without it.
 
 Labels: **[reported]** by the owner or handed over by another session, **[measured]** printed by
 the probe on the real stick, **[source]** read in published code, **[unverified]** not checked.
@@ -114,8 +114,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Results on the real stick [measured, 2026-12-29]
 
-- The backup's home id matches the stick, and both list the same two nodes. No re-pairing was
-  needed.
+- The backup's home id matches the stick, and both list the same nodes. No re-pairing was needed.
 - Dimmer: `on` and `off` work. Right after a Set it reports a level near the old one (3 after
   `on`, 97 after `off`), and 99 or 0 when asked 5 seconds later. One of those later queries got
   no acknowledgement.
@@ -131,8 +130,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Hardware
 
-- Stick: Aeotec Z-Stick Gen5, ZW090-A, US 908.42 MHz, 500 series, USB `0658:0200`, `cdc_acm`,
-  `/dev/ttyACM0` on an Arch Linux host. [reported]
+- Tested stick: Aeotec Z-Stick Gen5, ZW090-A, 500 series, USB `0658:0200`, `cdc_acm`,
+  `/dev/ttyACM0`. [reported]
 - Pairings are stored in the stick's NVM, so a new host program should see the same nodes
   without re-pairing. [measured]
 - `identify` prints product `0086:0101:005a`, Z-Wave library 4.54, firmware 1.1, and says the
@@ -140,18 +139,17 @@ cargo build --release --target x86_64-unknown-linux-musl
   product type of the same stick. [measured]
 - One program can hold the serial port at a time. Stop Z-Wave JS UI first.
 - The process needs serial access: group `uucp` on Arch, or root. Root works. [measured]
-- Backups exist of the Z-Wave JS UI store and the stick NVM. The store can contain network
-  keys. Neither belongs in git.
+- A backup of the Z-Wave JS UI store can contain network keys. Neither it nor a backup of the
+  stick's NVM belongs in git.
 
-## Devices
+## Tested devices
 
-| Device | State | Notes |
-|---|---|---|
-| Inovelli NZW30 on/off | paired, no security | Model as reported by the owner. Include/exclude: 6 quick taps on top. Its LED did not blink during pairing. |
-| GE ZW3005 dimmer | paired, no security | `0063:4944:3038`, firmware 5.29 [measured]: the 14294, 500 series. |
-| Third GE switch | unknown | Blue LED blinks constantly. Do not use for testing. |
-| Remaining GE switches | not paired | Models unknown. Include/exclude: one quick tap on top. |
+| Device | Notes |
+|---|---|
+| Inovelli NZW30 on/off | Include/exclude: 6 quick taps on top. [reported] |
+| GE ZW3005 dimmer | `0063:4944:3038`, firmware 5.29 [measured]: the 14294, 500 series. |
 
+- GE switches include and exclude with one quick tap on top. [reported]
 - Older GE switches may not report paddle taps, which would require polling. [unverified, most
   likely on the 300 series 12724]
 - The 14294 sends Basic Set for "Double Tap" (association group 3). Basic Set is not a state
@@ -245,10 +243,6 @@ boss limits that matter here:
    `identifiers` list, `payload_on` / `payload_off`, availability lists with shared topics,
    skipping `entity_category: config`, and `light`). Settings alone do not work, because
    Z-Wave JS UI publishes text JSON-quoted (`"ON"`). [reported]
-
-## Unknown
-
-- Models of the unpaired GE switches.
 
 ## Links
 

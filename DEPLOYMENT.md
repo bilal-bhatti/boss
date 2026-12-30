@@ -11,13 +11,13 @@ troubleshooting. For design/architecture see [`AGENTS.md`](./AGENTS.md).
 ## 1. Topology
 
 ```
-ESPHome switches ──MQTT──▶  broker (relay, 192.0.2.10)
+ESPHome switches ──MQTT──▶  broker (192.0.2.10)
                                   │
                                   ▼  homeassistant/{switch,light}/# (discovery)
                            boss container (192.0.2.20)  ──Matter/mDNS──▶  Apple Home hub
 ```
 
-- Broker: `relay` Incus container, `192.0.2.10:1883`, plain TCP.
+- Broker: `192.0.2.10:1883`, plain TCP.
 - Bridge: `boss` Incus container, Debian x86_64, bridged `eth0` on the LAN.
 - Both share the LAN so the Matter node is L2-reachable by the Home hub.
 
